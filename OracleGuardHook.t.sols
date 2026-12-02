@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.26;
+
+import {Test, Vm, console2} from "forge-std/Test.sol";
+import {Deployers} from "@uniswap/v4-core/test/utils/Deployers.sol";
+import {IHooks} from "v4-core/interfaces/IHooks.sol";
+import {IPoolManager} from "v4-core/interfaces/IPoolManager.sol";
+import {Hooks} from "v4-core/libraries/Hooks.sol";
+import {LPFeeLibrary} from "v4-core/libraries/LPFeeLibrary.sol";
+import {TickMath} from "v4-core/libraries/TickMath.sol";
+import {PoolKey} from "v4-core/types/PoolKey.sol";
+import {Currency} from "v4-core/types/Currency.sol";
+import {SwapParams} from "v4-core/types/PoolOperation.sol";
+import {CustomRevert} from "v4-core/libraries/CustomRevert.sol";
+import {PoolSwapTest} from "v4-core/test/PoolSwapTest.sol";
+import {HookMiner} from "v4-periphery-test/shared/HookMiner.sol";
+import {OracleGuardHook} from "../src/hooks/OracleGuardHook.sol";
+import {OracleRegistry} from "../src/oracle/OracleRegistry.sol";
+import {SessionRegistry} from "../src/sessions/SessionRegistry.sol";
+import {MockAggregator} from "./mocks/MockAggregator.sol";
+
+contract OracleGuardHookTest is Test, Deployers {
+    uint160 constant FLAGS =
+        uint160(Hooks.BEFORE_INITIALIZE_FLAG | Hooks.BEFORE_SWAP_FLAG | Hooks.AFTER_SWAP_FLAG);
+    uint256 constant MAX_DEV_BPS = 120; // 1.2%
+    uint24 constant BASE_FEE = 500; // 0.05%
+    uint24 constant SLOPE = 5_000; // 0.5x: every bp of deviation adds 0.5 bp of fee
+    uint24 constant MAX_FEE = 10_000; // 1%
+    uint24 constant CLOSED_MULT = 20_000; // 2x while the stock market is closed
+    uint256 constant CLOSED_MAX_MOVE = 50; // 0.5% price move per transaction while closed
+
+    OracleGuardHook hook;
+    OracleRegistry registry;
+    SessionRegistry sessions;
+    MockAggregator feed0;
+    MockAggregator feed1;
+    PoolKey poolKey;
+
+    function setUp() public {
+        vm.warp(1_800_000_000);
+        deployFreshManagerAndRouters();
+        deployMintAndApprove2Currencies();
+
+        registry = new OracleRegistry(address(this));
+        sessions = new SessionRegistry(address(this));
+        feed0 = new MockAggregator(8);
+        feed1 = new MockAggregator(8);
+        feed0.set(1e8, block.timestamp); // $1.00
+        feed1.set(1e8, block.timestamp); // $1.00
+        registry.setFeed(Currency.unwrap(currency0), feed0, 3_900);
+        registry.setFeed(Currency.unwrap(currency1), feed1, 3_900);
+
+        bytes memory args = abi.encode(address(manager), address(registry), address(sessions), MAX_DEV_BPS, BASE_FEE, SLOPE, MAX_FEE, CLOSED_MULT, CLOSED_MAX_MOVE);
+        (address expected, bytes32 salt) =
+            HookMiner.find(address(this), FLAGS, type(OracleGuardHook).creationCode, args);
+        hook = new OracleGuardHook{salt: salt}(IPoolManager(address(manager)), registry, sessions, MAX_DEV_BPS, BASE_FEE, SLOPE, MAX_FEE, CLOSED_MULT, CLOSED_MAX_MOVE);
+        assertEq(address(hook), expected);
+
+        // Pool at 1:1, liquidity between ticks -120 and 120 (about +-1.2% around the start price).
+        (poolKey,) = initPoolAndAddLiquidity(
+            currency0, currency1, IHooks(address(hook)), LPFeeLibrary.DYNAMIC_FEE_FLAG, SQRT_PRICE_1_1
+        );
+        vm.recordLogs();
+    }
+
+    // ---------------------------------------------------------------- setup / permissions
+
+    function test_addressEncodesExactlyThePermissions() public view {
+        assertEq(uint160(address(hook)) & Hooks.ALL_HOOK_MASK, FLAGS);
+        assertTrue(Hooks.hasPermission(IHooks(address(hook)), Hooks.AFTER_SWAP_FLAG));
+        assertFalse(Hooks.hasPermission(IHooks(address(hook)), Hooks.BEFORE_ADD_LIQUIDITY_FLAG));
+    }
+
+    function test_constructorRejectsWrongAddress() public {
+        vm.expectRevert();
+        new OracleGuardHook(IPoolManager(address(manager)), registry, sessions, MAX_DEV_BPS, BASE_FEE, SLOPE, MAX_FEE, CLOSED_MULT, CLOSED_MAX_MOVE);
+    }
+
+    function test_staticFeePoolIsRejected() public {
+        vm.expectRevert();
+        initPool(currency0, currency1, IHooks(address(hook)), 3000, SQRT_PRICE_1_1);
+    }
+
+    function test_onlyPoolManagerCanCall() public {
+        PoolKey memory k;
+        vm.expectRevert(OracleGuardHook.NotPoolManager.selector);
+        hook.beforeInitialize(address(this), k, SQRT_PRICE_1_1);
+    }
+
+    // ---------------------------------------------------------------- the guard
+
+    function test_startsAtZeroDeviation() public view {
+        assertEq(hook.deviationBps(poolKey), 0);
+    }
+
+    function test_smallSwapInsideBandPasses() public {
+        swap(poolKey, true, -1e15, ZERO_BYTES);
+        int256 dev = hook.deviationBps(poolKey);
+        assertLt(dev, 0);
+        assertLe(_abs(dev), MAX_DEV_BPS);
+    }
+
+    /// Pool at 1:1, oracle moves token0 to $1.03: the pool is ~3% below the oracle.
+    function test_swapPushingFurtherAwayIsBlocked() public {
+        feed0.set(1.03e8, block.timestamp);
+        assertLt(hook.deviationBps(poolKey), -int256(MAX_DEV_BPS));
+        // zeroForOne sells token0 and pushes its price down, further from the oracle
+        _expectHookError(true, -1e15, OracleGuardHook.DeviationTooHigh.selector);
+    }
+
+    function test_swapPullingBackTowardOraclePasses() public {
+        feed0.set(1.013e8, block.timestamp); // pool ~1.3% below the oracle
+        int256 beforeDev = hook.deviationBps(poolKey);
+        // oneForZero buys token0 and pushes its price up, toward the oracle
+        swap(poolKey, false, -1e15, ZERO_BYTES);
+        int256 afterDev = hook.deviationBps(poolKey);
+        assertGt(afterDev, beforeDev);
+        console2.log("deviation bps before:", beforeDev);
+        console2.log("deviation bps after: ", afterDev);
+    }
+
+    /// The case that a "only allow swaps toward the oracle" check in beforeSwap would miss:
+    /// the swap starts in the right direction and overshoots past the band on the other side.
+    function test_overshootPastTheBandIsBlocked() public {
+        feed0.set(1.013e8, block.timestamp);
+        // huge oneForZero: runs through all liquidity and pushes the price far above the oracle
+        _expectHookError(false, -1e30, OracleGuardHook.DeviationTooHigh.selector);
+    }
+
+    /// Starts inside the band, ends far outside it.
+    function test_swapLeavingTheBandIsBlocked() public {
+        _expectHookError(true, -1e30, OracleGuardHook.DeviationTooHigh.selector);
+    }
+
+    function test_staleOraclePausesThePool() public {
+        vm.warp(block.timestamp + 3_901);
+        _expectHookError(true, -1e15, OracleGuardHook.OracleUnavailable.selector);
+    }
+
+    function test_badOracleAnswerPausesThePool() public {
+        feed1.set(0, block.timestamp);
+        _expectHookError(false, -1e15, OracleGuardHook.OracleUnavailable.selector);
+    }
+
+    function test_freshOracleResumesThePool() public {
+        vm.warp(block.timestamp + 3_901);
+        feed0.set(1e8, block.timestamp);
+        feed1.set(1e8, block.timestamp);
+        swap(poolKey, true, -1e15, ZERO_BYTES);
+    }
+
+    // ---------------------------------------------------------------- creating a pool
+
+    function test_poolFarFromOracleCannotBeCreated() public {
+        feed0.set(1.05e8, block.timestamp); // oracle says 1.05, pool would start at 1.00
+        vm.expectRevert(); // wrapped by the PoolManager; checked by selector in the test below
+        initPool(currency0, currency1, IHooks(address(hook)), LPFeeLibrary.DYNAMIC_FEE_FLAG, 10, SQRT_PRICE_1_1);
+    }
+
+    function test_poolFarFromOracleRevertsWithTheRightError() public {
+        feed0.set(1.05e8, block.timestamp);
+        PoolKey memory k = PoolKey(currency0, currency1, LPFeeLibrary.DYNAMIC_FEE_FLAG, 10, IHooks(address(hook)));
+        try manager.initialize(k, SQRT_PRICE_1_1) {
+            revert("should not initialize");
+        } catch (bytes memory err) {
+            assertEq(bytes4(err), CustomRevert.WrappedError.selector);
+            bytes memory body = new bytes(err.length - 4);
+            for (uint256 i; i < body.length; i++) body[i] = err[i + 4];
+            (,, bytes memory reason,) = abi.decode(body, (address, bytes4, bytes, bytes));
+            assertEq(bytes4(reason), OracleGuardHook.StartPriceFarFromOracle.selector);
+        }
+    }
+
+    function test_poolAtOraclePriceCanBeCreated() public {
+        feed0.set(1.05e8, block.timestamp);
+        PoolKey memory k = PoolKey(currency0, currency1, LPFeeLibrary.DYNAMIC_FEE_FLAG, 10, IHooks(address(hook)));
+        manager.initialize(k, hook.oracleSqrtPriceX96(k));
+        assertEq(hook.deviationBps(k), 0);
+    }
+
+    /// Whatever the two oracle prices, a pool created at oracleSqrtPriceX96 starts at 0 bps deviation.
+    function testFuzz_oracleSqrtPriceRoundTrips(uint256 p0, uint256 p1) public {
+        p0 = bound(p0, 1e2, 1e16); // $0.000001 .. $100M with 8 decimals
+        p1 = bound(p1, 1e2, 1e16);
+        feed0.set(int256(p0), block.timestamp);
+        feed1.set(int256(p1), block.timestamp);
+        PoolKey memory k = PoolKey(currency0, currency1, LPFeeLibrary.DYNAMIC_FEE_FLAG, 10, IHooks(address(hook)));
+        manager.initialize(k, hook.oracleSqrtPriceX96(k));
+        assertEq(hook.deviationBps(k), 0);
+    }
+
+    // ---------------------------------------------------------------- dynamic fee
+
+    function test_feeMath() public view {
+        assertEq(hook.swapFee(0, true, true), BASE_FEE, "no deviation: base fee");
+        assertEq(hook.swapFee(0, false, true), BASE_FEE, "no deviation: base fee");
+        // pool 100 bp above the oracle: selling token0 (zeroForOne) moves it back
+        assertEq(hook.swapFee(100, true, true), 500 + 100 * 50, "toward oracle pays more");
+        assertEq(hook.swapFee(100, false, true), BASE_FEE, "away from oracle pays base");
+        assertEq(hook.swapFee(-100, false, true), 500 + 100 * 50);
+        assertEq(hook.swapFee(-100, true, true), BASE_FEE);
+        assertEq(hook.swapFee(10_000, true, true), MAX_FEE, "capped");
+    }
+
+    function testFuzz_feeStaysInBounds(int256 dev, bool zeroForOne, bool open) public view {
+        dev = bound(dev, -1e12, 1e12);
+        uint24 fee = hook.swapFee(dev, zeroForOne, open);
+        assertGe(fee, BASE_FEE);
+        assertLe(fee, MAX_FEE);
+    }
+
+    /// The fee must stay below the gap, or arbitrage stops and a drifted pool is never pulled back.
+    /// With base 0.05% (0.10% when the market is closed) and slope 0.5, that holds for any gap above 0.20%.
+    function testFuzz_feeNeverEatsTheWholeGap(int256 dev, bool zeroForOne, bool open) public view {
+        dev = bound(dev, -1e12, 1e12);
+        vm.assume(_abs(dev) > 20);
+        uint24 fee = hook.swapFee(dev, zeroForOne, open);
+        assertLt(uint256(fee), _abs(dev) * 100, "fee >= deviation");
+    }
+
+    function test_swapFeeIsChargedOnChain() public {
+        feed0.set(1.005e8, block.timestamp); // pool ~0.5% below the oracle, inside the band
+        int256 dev = hook.deviationBps(poolKey);
+        assertLt(dev, 0);
+
+        swap(poolKey, true, -1e15, ZERO_BYTES); // selling token0: away from the oracle
+        assertEq(_lastSwapFee(), BASE_FEE, "away: base fee");
+
+        dev = hook.deviationBps(poolKey);
+        swap(poolKey, false, -1e15, ZERO_BYTES); // buying token0: toward the oracle
+        uint24 fee = _lastSwapFee();
+        assertEq(fee, BASE_FEE + uint24(_abs(dev) * SLOPE / 100), "toward: base + slope x deviation");
+        console2.log("deviation bps:", dev);
+        console2.log("fee (1e6 = 100%):", fee);
+    }
+
+    // ---------------------------------------------------------------- market sessions
+
+    uint256 constant MON_15_00_UTC = 1794841200; // 2026-11-16, 10:00 in New York
+    uint256 constant SAT_15_00_UTC = 1795273200; // 2026-11-21
+
+    /// token0 is a "stock": NYSE hours 9:30-16:00, New York winter time (UTC-5), Monday-Friday.
+    function _stockSchedule() private {
+        sessions.setSchedule(Currency.unwrap(currency0), 9.5 hours, 16 hours, -5 hours, 0x1f);
+        feed0.set(1e8, block.timestamp);
+        feed1.set(1e8, block.timestamp);
+    }
+
+    function test_noScheduleMeansAlwaysOpen() public view {
+        assertTrue(hook.marketOpen(poolKey));
+    }
+
+    function test_closedMarketDoublesTheBaseFee() public {
+        vm.warp(SAT_15_00_UTC);
+        _stockSchedule();
+        assertFalse(hook.marketOpen(poolKey));
+        swap(poolKey, true, -1e15, ZERO_BYTES);
+        assertEq(_lastSwapFee(), BASE_FEE * 2);
+    }
+
+    function test_openMarketPaysTheNormalFee() public {
+        vm.warp(MON_15_00_UTC);
+        _stockSchedule();
+        assertTrue(hook.marketOpen(poolKey));
+        swap(poolKey, true, -1e15, ZERO_BYTES);
+        assertEq(_lastSwapFee(), BASE_FEE);
+    }
+
+    function test_closedMarketDoesNotMultiplyTheDeviationPart() public {
+        assertEq(hook.swapFee(100, true, false), 1_000 + 100 * 50);
+        assertEq(hook.swapFee(100, true, true), 500 + 100 * 50);
+    }
+
+    // ---------------------------------------------------------------- size cap while closed
+    // Liquidity is 1e18 between ticks -120 and 120, so 1e15 of token0 moves the price ~0.2%.
+    // Note: Foundry treats every call a test makes as its own transaction and clears transient
+    // storage between them. To get two swaps into one transaction, the test calls itself once
+    // (twoSwapsInOneTx) and both swaps run inside that call.
+
+    function test_closedSmallSwapPasses() public {
+        vm.warp(SAT_15_00_UTC);
+        _stockSchedule();
+        swap(poolKey, true, -1e15, ZERO_BYTES);
+    }
+
+    function test_closedLargeSwapIsBlocked() public {
+        vm.warp(SAT_15_00_UTC);
+        _stockSchedule();
+        // ~0.6% move: inside the 1.2% oracle band, but above the 0.5% closed-market cap
+        _expectHookError(true, -3e15, OracleGuardHook.TradeTooLargeWhileClosed.selector);
+    }
+
+    function test_sameSwapPassesWhenOpen() public {
+        vm.warp(MON_15_00_UTC);
+        _stockSchedule();
+        swap(poolKey, true, -3e15, ZERO_BYTES);
+    }
+
+    /// Two ~0.4% swaps in one transaction: the second one pushes the total past 0.5%.
+    function test_splittingInsideOneTransactionDoesNotHelp() public {
+        vm.warp(SAT_15_00_UTC);
+        _stockSchedule();
+        this.twoSwapsInOneTx();
+    }
+
+    function twoSwapsInOneTx() external {
+        swap(poolKey, true, -2e15, ZERO_BYTES);
+        _expectHookError(true, -2e15, OracleGuardHook.TradeTooLargeWhileClosed.selector);
+    }
+
+    /// The cap is per transaction: the same two swaps as two transactions both pass.
+    function test_separateTransactionsEachGetTheirOwnCap() public {
+        vm.warp(SAT_15_00_UTC);
+        _stockSchedule();
+        swap(poolKey, true, -2e15, ZERO_BYTES);
+        swap(poolKey, true, -2e15, ZERO_BYTES);
+    }
+
+    function test_constructorRejectsBadFeeConfig() public {
+        vm.expectRevert(OracleGuardHook.BadFeeConfig.selector);
+        new OracleGuardHook(IPoolManager(address(manager)), registry, sessions, MAX_DEV_BPS, BASE_FEE, 10_000, MAX_FEE, CLOSED_MULT, CLOSED_MAX_MOVE);
+        vm.expectRevert(OracleGuardHook.BadFeeConfig.selector);
+        new OracleGuardHook(IPoolManager(address(manager)), registry, sessions, MAX_DEV_BPS, 20_000, SLOPE, MAX_FEE, CLOSED_MULT, CLOSED_MAX_MOVE);
+        vm.expectRevert(OracleGuardHook.BadFeeConfig.selector);
+        new OracleGuardHook(IPoolManager(address(manager)), registry, sessions, MAX_DEV_BPS, BASE_FEE, SLOPE, 1_000_001, CLOSED_MULT, CLOSED_MAX_MOVE);
+        vm.expectRevert(OracleGuardHook.BadFeeConfig.selector);
+        new OracleGuardHook(IPoolManager(address(manager)), registry, sessions, MAX_DEV_BPS, BASE_FEE, SLOPE, MAX_FEE, 9_999, CLOSED_MAX_MOVE);
+        vm.expectRevert(OracleGuardHook.BadFeeConfig.selector);
+        new OracleGuardHook(IPoolManager(address(manager)), registry, sessions, MAX_DEV_BPS, BASE_FEE, SLOPE, MAX_FEE, CLOSED_MULT, 0);
+    }
+
+    // ---------------------------------------------------------------- math
+
+    function test_deviationMath() public view {
+        uint160 one = uint160(SQRT_PRICE_1_1);
+        assertEq(hook.deviationFromSqrt(one, one), 0);
+        // sqrt price 1% higher -> price 2.01% higher (one / 100 rounds down, so allow 1 bp)
+        assertApproxEqAbs(hook.deviationFromSqrt(one + one / 100, one), 201, 1);
+        assertApproxEqAbs(hook.deviationFromSqrt(one - one / 100, one), -199, 1);
+    }
+
+    function test_deviationMathDoesNotOverflowAtExtremes() public view {
+        uint160 lo = TickMath.MIN_SQRT_PRICE;
+        uint160 hi = TickMath.MAX_SQRT_PRICE - 1;
+        assertEq(hook.deviationFromSqrt(hi, lo), 1e14, "saturates");
+        assertEq(hook.deviationFromSqrt(lo, hi), -9_999, "can't go below -100%");
+        assertEq(hook.deviationFromSqrt(lo, lo), 0);
+        assertEq(hook.deviationFromSqrt(hi, hi), 0);
+    }
+
+    /// The PoolManager wraps hook reverts in WrappedError(target, selector, reason, details).
+    /// Unwrap it and check that the hook failed for the reason this test is about.
+    function _expectHookError(bool zeroForOne, int256 amount, bytes4 expected) private {
+        SwapParams memory p = SwapParams({
+            zeroForOne: zeroForOne,
+            amountSpecified: amount,
+            sqrtPriceLimitX96: zeroForOne ? MIN_PRICE_LIMIT : MAX_PRICE_LIMIT
+        });
+        try swapRouter.swap(poolKey, p, PoolSwapTest.TestSettings(false, false), ZERO_BYTES) {
+            revert("swap should have reverted");
+        } catch (bytes memory err) {
+            assertEq(bytes4(err), CustomRevert.WrappedError.selector, "not a wrapped hook error");
+            bytes memory body = new bytes(err.length - 4);
+            for (uint256 i; i < body.length; i++) body[i] = err[i + 4];
+            (address target,, bytes memory reason,) = abi.decode(body, (address, bytes4, bytes, bytes));
+            assertEq(target, address(hook), "reverted outside the hook");
+            assertEq(bytes4(reason), expected, "hook reverted for a different reason");
+        }
+    }
+
+    /// Fee the PoolManager actually used, from the last Swap event.
+    function _lastSwapFee() private returns (uint24 fee) {
+        // getRecordedLogs returns the logs since the last call, so this is the swap just made
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        bytes32 sig = keccak256("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)");
+        for (uint256 i = logs.length; i > 0; i--) {
+            if (logs[i - 1].topics[0] == sig) {
+                (,,,,, fee) = abi.decode(logs[i - 1].data, (int128, int128, uint160, uint128, int24, uint24));
+                return fee;
+            }
+        }
+        revert("no Swap event");
+    }
+
+    function _abs(int256 x) private pure returns (uint256) {
+        return x >= 0 ? uint256(x) : uint256(-x);
+    }
+}

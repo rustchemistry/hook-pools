@@ -1,0 +1,44 @@
+specVersion: 1.2.0
+schema:
+  file: ./schema.graphql
+dataSources:
+  - kind: ethereum
+    name: OracleRegistry
+    network: mainnet
+    source:
+      address: "0x0000000000000000000000000000000000000000" # not deployed
+      abi: OracleRegistry
+      startBlock: 0
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.9
+      language: wasm/assemblyscript
+      entities: [Feed, FeedChange]
+      abis:
+        - name: OracleRegistry
+          file: ./abis/OracleRegistry.json
+      eventHandlers:
+        - event: FeedSet(indexed address,address,uint32)
+          handler: handleFeedSet
+      file: ./src/oracleRegistry.ts
+  - kind: ethereum
+    name: SessionRegistry
+    network: mainnet
+    source:
+      address: "0x0000000000000000000000000000000000000000" # not deployed
+      abi: SessionRegistry
+      startBlock: 0
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.9
+      language: wasm/assemblyscript
+      entities: [Schedule]
+      abis:
+        - name: SessionRegistry
+          file: ./abis/SessionRegistry.json
+      eventHandlers:
+        - event: ScheduleSet(indexed address,uint32,uint32,int32,uint8)
+          handler: handleScheduleSet
+        - event: ScheduleCleared(indexed address)
+          handler: handleScheduleCleared
+      file: ./src/sessionRegistry.ts

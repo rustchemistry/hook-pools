@@ -1,0 +1,29 @@
+type Feed @entity {
+  "token address"
+  id: Bytes!
+  aggregator: Bytes!
+  maxAge: BigInt!
+  updatedAtBlock: BigInt!
+  history: [FeedChange!]! @derivedFrom(field: "feed")
+}
+
+type FeedChange @entity(immutable: true) {
+  id: Bytes!
+  feed: Feed!
+  aggregator: Bytes!
+  maxAge: BigInt!
+  block: BigInt!
+  timestamp: BigInt!
+  tx: Bytes!
+}
+
+type Schedule @entity {
+  "token address"
+  id: Bytes!
+  open: Int!
+  close: Int!
+  utcOffset: Int!
+  days: Int!
+  active: Boolean!
+  updatedAtBlock: BigInt!
+}
